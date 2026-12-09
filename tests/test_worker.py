@@ -38,17 +38,18 @@ class WorkerQueueTests(unittest.TestCase):
         self.add_request("recent", "running", recent.strftime("%Y-%m-%d %H:%M:%S"))
         self.add_request("legacy", "running")
         self.add_request("queued", "queued")
-        self.add_request("cancelled", "cancelled", old.strftime("%Y-%m-%d %H:%M:%S"))
+        self.add_request("done", "done", old.strftime("%Y-%m-%d %H:%M:%S"))
 
         count = worker.requeue_stale(self.db, now)
 
         states = dict(self.db.execute("SELECT job_id, state FROM tailor_jobs"))
         self.assertEqual(count, 2)
         self.assertEqual(states, {"stale": "queued", "boundary": "running", "recent": "running",
-                                  "legacy": "queued", "queued": "queued", "cancelled": "cancelled"})
+                                  "legacy": "queued", "queued": "queued", "done": "done"})
 
-    def test_claim_skips_cancelled_jobs_and_increments_attempt(self):
-        self.add_request("cancelled", "cancelled")
+    def test_claim_skips_non_queued_jobs_and_increments_attempt(self):
+        self.add_request("done", "done")
+        self.add_request("failed", "failed")
         self.add_request("queued", "queued")
 
         claimed = worker.claim(self.db, datetime(2026, 11, 26, 10, 1, tzinfo=timezone.utc))
@@ -58,15 +59,15 @@ class WorkerQueueTests(unittest.TestCase):
                          ("running", 1, "2026-11-26 10:01:00"))
         self.assertIsNone(worker.claim(self.db))
 
-    def test_finish_does_not_overwrite_cancelled_or_reclaimed_attempts(self):
-        self.add_request("cancelled", "cancelled", attempt=1)
+    def test_finish_does_not_overwrite_non_running_or_reclaimed_attempts(self):
+        self.add_request("done", "done", attempt=1)
         self.add_request("reclaimed", "running", attempt=2)
 
-        worker.finish(self.db, "cancelled", 1, "done")
+        worker.finish(self.db, "done", 1, "failed", error="late")
         worker.finish(self.db, "reclaimed", 1, "failed", error="old attempt")
 
         states = dict(self.db.execute("SELECT job_id, state FROM tailor_jobs"))
-        self.assertEqual(states, {"cancelled": "cancelled", "reclaimed": "running"})
+        self.assertEqual(states, {"done": "done", "reclaimed": "running"})
 
     def test_startup_requeues_all_running_rows_regardless_of_age(self):
         """At restart every running row must go back to queued — it was owned by the dead worker."""
@@ -75,13 +76,13 @@ class WorkerQueueTests(unittest.TestCase):
         self.add_request("old_running", "running", old)
         self.add_request("recent_running", "running", recent)
         self.add_request("already_queued", "queued")
-        self.add_request("cancelled", "cancelled", old)
+        self.add_request("done", "done", old)
 
         worker.startup(self.db)
 
         states = dict(self.db.execute("SELECT job_id, state FROM tailor_jobs"))
         self.assertEqual(states, {"old_running": "queued", "recent_running": "queued",
-                                   "already_queued": "queued", "cancelled": "cancelled"})
+                                   "already_queued": "queued", "done": "done"})
 
 
 if __name__ == "__main__":
