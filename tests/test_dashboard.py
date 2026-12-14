@@ -113,12 +113,26 @@ class RenderingTests(unittest.TestCase):
         self.assertIn('data-act="tailor-retry"', out)
         self.assertNotIn('data-act="tailor-cancel"', out)
 
-    def test_cancelled_tailor_has_a_status_and_can_be_started_again(self):
-        out = d.render_tailor(Row(id="t:1", tj_state="cancelled"))
+    def test_overdue_running_tailor_offers_cancel_with_fake_clock(self):
+        just_under = datetime(2026, 11, 26, 10, 14, 59, tzinfo=d.timezone.utc)
+        out_under = d.render_tailor(Row(id="t:1", tj_state="running", tj_requested="2026-11-26 09:59:50",
+                                        tj_started="2026-11-26 10:00:00", tj_heartbeat="2026-11-26 10:14:55"),
+                                    now=just_under)
+        self.assertNotIn('data-act="tailor-cancel"', out_under)
 
-        self.assertIn('role="status"', out)
-        self.assertIn("Request cancelled.", out)
-        self.assertIn('data-act="tailor"', out)
+        overdue_now = datetime(2026, 11, 26, 10, 15, 0, tzinfo=d.timezone.utc)
+        out_live = d.render_tailor(Row(id="t:1", tj_state="running", tj_requested="2026-11-26 09:59:50",
+                                       tj_started="2026-11-26 10:00:00", tj_heartbeat="2026-11-26 10:14:55"),
+                                   now=overdue_now)
+        self.assertIn("overdue", out_live)
+        self.assertIn('data-act="tailor-cancel"', out_live)
+        self.assertNotIn('data-act="tailor-retry"', out_live)
+
+        out_offline = d.render_tailor(Row(id="t:1", tj_state="running", tj_requested="2026-11-26 09:59:50",
+                                          tj_started="2026-11-26 10:00:00", tj_heartbeat="2026-11-26 10:14:00"),
+                                      now=overdue_now)
+        self.assertIn('data-act="tailor-retry"', out_offline)
+        self.assertIn('data-act="tailor-cancel"', out_offline)
 
     def test_restored_resume_shows_downloads_history_and_claim_warnings(self):
         warnings = json.dumps(["Not found in your master CV, please verify: Kubernetes"])
@@ -505,11 +519,11 @@ class RouteTests(unittest.TestCase):
 
         status, body = self.call(d.cancel_tailor, d.TailorCancel(id="t:1"))
 
-        self.assertEqual((status, body), (200, {"state": "cancelled"}))
+        self.assertEqual((status, body), (200, {"state": None}))
         self.assertIsNone(self.row("SELECT state FROM tailor_jobs"))
         self.assertEqual(self.call(d.cancel_tailor, d.TailorCancel(id="t:1"))[0], 404)
 
-    def test_cancelled_regeneration_restores_latest_resume_and_warnings(self):
+    def test_cancel_regeneration_restores_latest_resume_and_warnings(self):
         warnings = json.dumps(["Not found in your master CV, please verify: Kubernetes"])
         con = sqlite3.connect(radar.DB_PATH)
         con.execute("INSERT INTO resume_versions (job_id, n, created, pdf, warnings) "
@@ -520,7 +534,7 @@ class RouteTests(unittest.TestCase):
 
         status, body = self.call(d.cancel_tailor, d.TailorCancel(id="t:1"))
 
-        self.assertEqual((status, body), (200, {"state": "cancelled"}))
+        self.assertEqual((status, body), (200, {"state": "done"}))
         restored = self.row("SELECT state, finished, pdf, warnings FROM tailor_jobs")
         self.assertEqual(restored, ("done", "2026-11-26 10:00:00", 1, warnings))
         out = d.render_tailor(
@@ -531,18 +545,58 @@ class RouteTests(unittest.TestCase):
         self.assertIn("History (1)", out)
         self.assertIn("<strong>Kubernetes</strong>", out)
 
-    def test_cancel_running_job_is_rejected(self):
-        """A running job cannot be cancelled — the worker can't be interrupted mid-run."""
+    def test_cancel_regeneration_of_pre_version_resume_restores_downloads_and_warnings(self):
+        warnings = json.dumps(["Not found in your master CV, please verify: Rust"])
+        con = sqlite3.connect(radar.DB_PATH)
+        con.execute("DELETE FROM resume_versions WHERE job_id = 't:1'")
+        con.execute("INSERT INTO tailor_jobs (job_id, state, finished, pdf, warnings) "
+                    "VALUES ('t:1', 'done', '2026-11-20 09:00:00', 1, ?)", (warnings,))
+        con.commit()
+        con.close()
+        (radar.TAILORED_DIR / f"{self.token}.tex").write_text("\\def\\cvrole{swe}\\def\\cvlang{en}\n")
+        (radar.TAILORED_DIR / f"{self.token}.pdf").write_bytes(b"%PDF-1.4")
+
+        self.assertEqual(self.call(d.request_tailor, d.TailorRequest(id="t:1"))[1], {"state": "queued"})
+        status, body = self.call(d.cancel_tailor, d.TailorCancel(id="t:1"))
+
+        self.assertEqual((status, body), (200, {"state": "done"}))
+        restored = self.row("SELECT state, pdf, warnings FROM tailor_jobs")
+        self.assertEqual(restored, ("done", 1, warnings))
+        con = sqlite3.connect(radar.DB_PATH)
+        con.row_factory = sqlite3.Row
+        vers = d.versions_for(con, ["t:1"]).get("t:1")
+        row = con.execute(f"{d.ROW_SQL} WHERE jobs.id = 't:1'").fetchone()
+        con.close()
+        out = d.render_tailor(row, vers)
+        self.assertIn("Resume (PDF)", out)
+        self.assertIn("LaTeX source", out)
+        self.assertIn("History (1)", out)
+        self.assertIn("<strong>Rust</strong>", out)
+
+    def test_cancel_running_job_is_rejected_until_overdue(self):
+        """A running job cannot be cancelled while within the stale limit; once overdue, cancel clears it."""
         self.call(d.request_tailor, d.TailorRequest(id="t:1"))
         con = sqlite3.connect(radar.DB_PATH)
-        con.execute("UPDATE tailor_jobs SET state = 'running', attempt = 1")
+        con.execute("UPDATE tailor_jobs SET state = 'running', started = '2026-11-26 10:00:00', attempt = 1")
         con.commit()
         con.close()
 
-        status, body = self.call(d.cancel_tailor, d.TailorCancel(id="t:1"))
-
-        self.assertEqual(status, 409)
+        before = datetime(2026, 11, 26, 10, 14, 59, tzinfo=d.timezone.utc)
+        res_early = asyncio.run(d._cancel_tailor(d.TailorCancel(id="t:1"), self.Req(), now=before))
+        self.assertEqual(res_early.status_code, 409)
         self.assertEqual(self.row("SELECT state FROM tailor_jobs"), ("running",))
+
+        overdue = datetime(2026, 11, 26, 10, 15, 0, tzinfo=d.timezone.utc)
+        body = asyncio.run(d._cancel_tailor(d.TailorCancel(id="t:1"), self.Req(), now=overdue))
+        self.assertEqual(body, {"state": "done"})
+        self.assertEqual(self.row("SELECT state FROM tailor_jobs"), ("done",))
+
+        # A late worker.finish from the abandoned attempt=1 must not clobber the restored card.
+        import worker
+        con = sqlite3.connect(radar.DB_PATH)
+        worker.finish(con, "t:1", 1, "failed", error="timed out")
+        con.close()
+        self.assertEqual(self.row("SELECT state, error FROM tailor_jobs"), ("done", None))
 
     def test_retry_requeues_a_queued_request_without_losing_its_options(self):
         self.call(d.request_tailor, d.TailorRequest(id="t:1", notes="keep these", base=1, label="final"))

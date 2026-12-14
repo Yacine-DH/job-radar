@@ -82,12 +82,13 @@ ask the owner which one to use. (An earlier version hard-coded the address in th
 ## Data model (`jobs.db`)
 `jobs` (id `source:ref`, score, reason, cv_track swe|devops|ml, gaps JSON, status new|interested|applied|
 not_relevant, notified, distance_km...), `tailoring` (markdown analysis per job), `tailor_jobs` (queue:
-queued|running|done|failed|cancelled, request and start timestamps, attempt number, pdf flag, warnings JSON),
-`worker_heartbeat` (the worker's latest UTC heartbeat), `resume_versions` (every successful resume generation is
-archived as `cv/tailored/<token>.v<N>.tex|pdf`, last 10 kept, lazy v1 backfill before the first overwrite; the dashboard
-shows a collapsed **History (N)** control), `runs` (one row per real daily run: per-source counts and
-failed sources, shown in the dashboard header/sidebar; dry runs do not write it). Ranking prompts include the
-user's past status decisions. Email shows at most `TOP_N` cards scoring >= `MIN_SCORE` (50), rest as "+N more".
+queued|running|done|failed, request and start timestamps, attempt number, pdf flag, warnings JSON; queued or overdue
+running requests can be cancelled to restore the previous resume or delete the row), `worker_heartbeat` (the worker's
+latest UTC heartbeat), `resume_versions` (every successful resume generation is archived as
+`cv/tailored/<token>.v<N>.tex|pdf`, last 10 kept, lazy v1 backfill via `ensure_baseline` before overwriting or queuing
+a regeneration; the dashboard shows a collapsed **History (N)** control), `runs` (one row per real daily run:
+per-source counts and failed sources, shown in the dashboard header/sidebar; dry runs do not write it). Ranking prompts
+include the user's past status decisions. Email shows at most `TOP_N` cards scoring >= `MIN_SCORE` (50), rest as "+N more".
 
 ## Known limitations / open items
 - PDFs: `tectonic` 0.17.0 (XeTeX) is installed at `~/.local/bin/tectonic` (official GitHub release, SHA-256 matched

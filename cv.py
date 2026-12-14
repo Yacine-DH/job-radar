@@ -349,7 +349,7 @@ def _private_copy(src: Path, dst: Path) -> None:
 
 
 def snapshot_version(db: sqlite3.Connection, job_id: str, role: str | None = None, lang: str | None = None,
-                     warnings: list | None = None, created: str | None = None) -> int | None:
+                     warnings: list | None = None, created: str | None = None, commit: bool = True) -> int | None:
     """Archive the current resume files as the next numbered version and record it; keeps the last KEEP_VERSIONS."""
     token = radar.file_token(job_id)
     cur_tex = radar.TAILORED_DIR / f"{token}.tex"
@@ -378,14 +378,15 @@ def snapshot_version(db: sqlite3.Connection, job_id: str, role: str | None = Non
                                     (job_id, radar.KEEP_VERSIONS))]
     for o in old:
         db.execute("DELETE FROM resume_versions WHERE job_id = ? AND n = ?", (job_id, o))
-    db.commit()
+    if commit:
+        db.commit()
     for o in old:
         for ext in ("tex", "pdf"):
             radar.version_path(token, o, ext).unlink(missing_ok=True)
     return n
 
 
-def ensure_baseline(db: sqlite3.Connection, job_id: str) -> None:
+def ensure_baseline(db: sqlite3.Connection, job_id: str, commit: bool = True) -> None:
     """Before overwriting, register resume files that predate version tracking as version 1."""
     tex = radar.TAILORED_DIR / f"{radar.file_token(job_id)}.tex"
     if not tex.exists() or db.execute("SELECT 1 FROM resume_versions WHERE job_id = ?", (job_id,)).fetchone():
@@ -396,7 +397,7 @@ def ensure_baseline(db: sqlite3.Connection, job_id: str) -> None:
         warnings = json.loads(row["warnings"] or "[]") if row else []
     except ValueError:
         warnings = []
-    snapshot_version(db, job_id, warnings=warnings, created=created)
+    snapshot_version(db, job_id, warnings=warnings, created=created, commit=commit)
 
 
 def set_label(db: sqlite3.Connection, job_id: str, n: int, label: str) -> None:

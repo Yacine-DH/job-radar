@@ -186,6 +186,8 @@ async def _request_tailor(body: TailorRequest, request: Request):
         problem = check_tailor_options(con, body.id, body.notes, body.base, body.label.strip())
         if problem:
             return JSONResponse({"error": problem}, status_code=422)
+        # Preserve any pre-versioning resume (and its warnings) before queuing overwrites tailor_jobs.
+        cv.ensure_baseline(con, body.id, commit=False)
         con.execute(
             "INSERT INTO tailor_jobs (job_id, state, requested, notes, base_n, label) VALUES (?, 'queued', CURRENT_TIMESTAMP, ?, ?, ?) "
             "ON CONFLICT(job_id) DO UPDATE SET state = 'queued', requested = CURRENT_TIMESTAMP, "
@@ -203,31 +205,41 @@ async def cancel_tailor(body: TailorCancel, request: Request):
         return busy(exc)
 
 
-async def _cancel_tailor(body: TailorCancel, request: Request):
+async def _cancel_tailor(body: TailorCancel, request: Request, now: datetime | None = None):
     origin = request.headers.get("origin")
     if origin and urlsplit(origin).netloc.lower() not in allowed_hosts():
         return JSONResponse({"error": "bad origin"}, status_code=403)
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
-        # Only queued jobs can be cancelled — a running job is mid-cv.run_request and cannot
-        # be interrupted cleanly; the user must wait for it to finish or time out.
-        queued = con.execute("SELECT 1 FROM tailor_jobs WHERE job_id = ? AND state = 'queued'",
-                             (body.id,)).fetchone()
-        if queued:
-            previous = con.execute(
-                "SELECT created, pdf, warnings FROM resume_versions WHERE job_id = ? ORDER BY n DESC LIMIT 1",
-                (body.id,)).fetchone()
-            if previous:
-                con.execute("UPDATE tailor_jobs SET state = 'done', finished = ?, pdf = ?, warnings = ?, "
-                            "error = NULL, started = NULL WHERE job_id = ? AND state = 'queued'",
-                            (previous["created"], previous["pdf"], previous["warnings"], body.id))
-            else:
-                con.execute("DELETE FROM tailor_jobs WHERE job_id = ? AND state = 'queued'", (body.id,))
-            return {"state": "cancelled"}
-        row = con.execute("SELECT state FROM tailor_jobs WHERE job_id = ?", (body.id,)).fetchone()
-    if row is None:
-        return JSONResponse({"error": "unknown request"}, status_code=404)
-    return JSONResponse({"error": f"request is already {row['state']}"}, status_code=409)
+        row = con.execute("SELECT state, started, requested FROM tailor_jobs WHERE job_id = ?",
+                          (body.id,)).fetchone()
+        if row is None:
+            return JSONResponse({"error": "unknown request"}, status_code=404)
+        # Normal running requests cannot be interrupted mid-cv.run_request, except when overdue:
+        # clearing the row unblocks the card, and worker.finish checks state = 'running' & attempt.
+        cancellable = (row["state"] == "queued"
+                       or (row["state"] == "running" and running_overdue(row["started"], row["requested"], now)))
+        if not cancellable:
+            return JSONResponse({"error": f"request is already {row['state']}"}, status_code=409)
+        previous = con.execute(
+            "SELECT created, pdf, warnings FROM resume_versions WHERE job_id = ? ORDER BY n DESC LIMIT 1",
+            (body.id,)).fetchone()
+        if previous:
+            con.execute("UPDATE tailor_jobs SET state = 'done', finished = ?, pdf = ?, warnings = ?, "
+                        "error = NULL, started = NULL WHERE job_id = ? AND state = ?",
+                        (previous["created"], previous["pdf"], previous["warnings"], body.id, row["state"]))
+            return {"state": "done"}
+        token = radar.file_token(body.id)
+        tex_path = radar.TAILORED_DIR / f"{token}.tex"
+        if tex_path.exists():
+            created = datetime.fromtimestamp(tex_path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            has_pdf = int((radar.TAILORED_DIR / f"{token}.pdf").exists())
+            con.execute("UPDATE tailor_jobs SET state = 'done', finished = ?, pdf = ?, warnings = '[]', "
+                        "error = NULL, started = NULL WHERE job_id = ? AND state = ?",
+                        (created, has_pdf, body.id, row["state"]))
+            return {"state": "done"}
+        con.execute("DELETE FROM tailor_jobs WHERE job_id = ? AND state = ?", (body.id, row["state"]))
+        return {"state": None}
 
 
 class DeleteVersions(BaseModel):
@@ -309,9 +321,18 @@ def parse_ts(s: str | None) -> datetime | None:
         return None
 
 
+SLOW_SECONDS = 300
+STALE_RUNNING_SECONDS = 900  # 15 minutes; beyond worker.STALE_AFTER_SECONDS so stuck jobs have a way out
+
+
 def worker_offline(heartbeat: str | None, now: datetime | None = None) -> bool:
     heartbeat_at = parse_ts(heartbeat)
     return heartbeat_at is None or (now or datetime.now(BERLIN)) - heartbeat_at > timedelta(seconds=30)
+
+
+def running_overdue(started: str | None, requested: str | None, now: datetime | None = None) -> bool:
+    since = parse_ts(started) or parse_ts(requested)
+    return since is not None and (now or datetime.now(timezone.utc)) - since >= timedelta(seconds=STALE_RUNNING_SECONDS)
 
 
 def fmt_day(s: str | None) -> str:
@@ -694,15 +715,25 @@ def render_tailor(r, versions: list | None = None, now: datetime | None = None) 
         time_label = "Started" if state == "running" else "Queued"
         requested_at = parse_ts(r["tj_requested"])
         elapsed = (now - requested_at).total_seconds() if requested_at else 0
-        slow = elapsed >= 300
+        slow = elapsed >= SLOW_SECONDS
+        overdue = state == "running" and running_overdue(r["tj_started"], r["tj_requested"], now)
         what = "Waiting in the queue…" if state == "queued" else "Tailoring resume…"
         offline = worker_offline(r["tj_heartbeat"], now)
-        if slow:
+        if slow or overdue:
             actions = ""
             if state == "queued":
                 message = "You can retry this request or cancel it."
                 actions = ('<div class="actions"><button type="button" class="btn" data-act="tailor-retry">Retry</button>'
                            '<button type="button" class="btn" data-act="tailor-cancel">Cancel</button></div>')
+            elif overdue:
+                if offline:
+                    message = "The worker is offline and this request is overdue. You can retry or cancel it."
+                    actions = ('<div class="actions"><button type="button" class="btn" data-act="tailor-retry">Retry</button>'
+                               '<button type="button" class="btn" data-act="tailor-cancel">Cancel</button></div>')
+                else:
+                    message = ("This request is overdue. Cancelling clears this card, though work already in flight "
+                               "cannot be stopped.")
+                    actions = '<div class="actions"><button type="button" class="btn" data-act="tailor-cancel">Cancel</button></div>'
             elif offline:
                 message = "The worker is offline. You can retry this request."
                 actions = '<div class="actions"><button type="button" class="btn" data-act="tailor-retry">Retry</button></div>'
@@ -726,20 +757,6 @@ def render_tailor(r, versions: list | None = None, now: datetime | None = None) 
             if now - heartbeat_at > timedelta(seconds=30):
                 box += (f'<div class="box warn" role="status">Worker offline since {e(fmt_hm(heartbeat))}; '
                         "your request will run when it is back.</div>")
-    elif state == "cancelled":
-        box = '<div class="box" role="status">Request cancelled.</div>'
-        idle = True
-        # If a previous resume exists, show its downloads and history so the user doesn't
-        # lose access to it after cancelling a regeneration request.
-        if versions:
-            latest = versions[0]
-            has_pdf = bool(latest["pdf"])
-            tok = radar.file_token(r["id"])
-            tex = f'<a class="btn{" " if has_pdf else " primary"}" href="/files/{tok}.tex" download>LaTeX source</a>'
-            pdf = (f'<a class="btn primary grow" href="/files/{tok}.pdf" download>{icon("download")}Resume (PDF)</a>'
-                   if has_pdf else "")
-            box += (f'<div class="dl">{pdf}{tex}</div>'
-                    f'<div class="boxfoot">{render_regen(r, versions)}{render_history(r, versions, state)}</div>')
     elif state == "failed":
         box = (f'<div class="box fail" role="alert"><div class="frow">{icon("xcircle", 18)}<div>'
                f'<strong>Couldn\'t tailor this resume.</strong><div class="mono">{e(r["tj_error"] or "unknown error")}</div>'
